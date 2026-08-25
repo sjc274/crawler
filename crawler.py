@@ -226,11 +226,11 @@ def extract_refs(f):
 # --------------------------------------------------------------------------- #
 # Flag scanning
 # --------------------------------------------------------------------------- #
-def record(results, flag, source, qualified=True):
-    key = flag
-    entry = results.setdefault(key, {"sources": set(), "qualified": qualified})
+def record(results, flag, source, qualified=True, note=None):
+    entry = results.setdefault(flag, {"sources": set(), "qualified": qualified, "notes": set()})
     entry["sources"].add(source)
-    # a flag qualifies if ANY sighting is non-header
+    if note: entry["notes"].add(note)
+    # a flag qualifies if ANY sighting is a qualifying one
     if qualified:
         entry["qualified"] = True
 
@@ -238,9 +238,17 @@ def scan_bytes(blob, source, results, qualified=True):
     if not blob: return
     for m in FLAG_RE.finditer(blob):
         record(results, m.group(0).decode("ascii"), source, qualified)
+    # UTF-16 encoded flags (an ASCII scan misses these — e.g. EXIF UserComment)
+    for enc in ("utf-16-le", "utf-16-be"):
+        try:
+            s = blob.decode(enc, "ignore").encode("latin1", "ignore")
+            for m in FLAG_RE.finditer(s):
+                record(results, m.group(0).decode("ascii"), source + "|" + enc, qualified)
+        except Exception:
+            pass
 
 def decode_passes(blob, source, results):
-    """base64 / hex / rot13 / reversed / numeric-char-array."""
+    """base64 / hex / rot13 / reversed / numeric-char-array (utf-16 handled in scan_bytes)."""
     if not blob: return
     text = blob.decode("utf-8", "replace")
     scan_bytes(blob[::-1], source + "|reversed", results)
@@ -294,10 +302,12 @@ def scan_image_metadata(f, results):
             seg = body[i + 4:i + 2 + seglen]
             if marker == 0xFE or 0xE0 <= marker <= 0xEF:   # COM or APPn
                 tag = "JPEG-COM" if marker == 0xFE else f"JPEG-APP{marker-0xE0}"
-                scan_bytes(seg, f"{src} :: {tag}", results)
-                if marker == 0xFE:                          # comment: accept bare hex
+                scan_bytes(seg, f"{src} :: {tag}", results)          # incl. UTF-16 (EXIF)
+                if marker == 0xFE:                          # comment: bare 16-hex = NON-standard
                     for h in HEX16_RE.findall(seg):
-                        record(results, f"VISUALPING{{{h.decode()}}}", f"{src} :: {tag} (bare 16-hex)")
+                        record(results, f"VISUALPING{{{h.decode()}}}",
+                               f"{src} :: {tag} (bare 16-hex)", qualified=False,
+                               note="bare 16-hex in image comment — non-standard format, likely a decoy")
             i += 2 + seglen
     elif body[:8] == b"\x89PNG\r\n\x1a\n":                # PNG
         import struct
@@ -308,13 +318,15 @@ def scan_image_metadata(f, results):
             if typ in (b"tEXt", b"iTXt"):
                 scan_bytes(chunk, f"{src} :: PNG-{typ.decode()}", results)
                 for h in HEX16_RE.findall(chunk):
-                    record(results, f"VISUALPING{{{h.decode()}}}", f"{src} :: PNG-{typ.decode()} (bare 16-hex)")
+                    record(results, f"VISUALPING{{{h.decode()}}}", f"{src} :: PNG-{typ.decode()} (bare 16-hex)",
+                           qualified=False, note="bare 16-hex in image metadata — non-standard format, likely a decoy")
             elif typ == b"zTXt":
                 try:
                     kw, rest = chunk.split(b"\0", 1); dec = zlib.decompress(rest[1:])
                     scan_bytes(dec, f"{src} :: PNG-zTXt", results)
                     for h in HEX16_RE.findall(dec):
-                        record(results, f"VISUALPING{{{h.decode()}}}", f"{src} :: PNG-zTXt (bare 16-hex)")
+                        record(results, f"VISUALPING{{{h.decode()}}}", f"{src} :: PNG-zTXt (bare 16-hex)",
+                               qualified=False, note="bare 16-hex in image metadata — non-standard format, likely a decoy")
                 except Exception: pass
             off += 12 + ln
 
@@ -468,9 +480,10 @@ def report(visited, results, manifest, review, suppressed):
 
     if header_only:
         L.append("")
-        L.append("HEADER-ONLY (DISQUALIFIED per site rules — staging placeholders):")
+        L.append("NON-QUALIFYING CANDIDATES (excluded — decoys / wrong format / header-only):")
         for flag in header_only:
-            L.append(f"   {flag}")
+            notes = "; ".join(sorted(results[flag]["notes"])) or "response header (site rule: header passwords are staging placeholders)"
+            L.append(f"   {flag}   [{notes}]")
             for s in sorted(results[flag]["sources"]):
                 L.append(f"      via {s}")
 
